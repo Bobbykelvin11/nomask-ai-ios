@@ -1,0 +1,8 @@
+*.xcodeproj
+build/
+DerivedData/
+.DS_Store
+NoMaskAI/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+.build/
+*.ipa
+ipa/
