@@ -16,9 +16,17 @@ NoMask has a documented, OpenAI-compatible API at `https://api.nomask.ai/v1`, bu
 - Pull to refresh, swipe back and forward, Back and Reload controls
 - File and photo uploads, camera, and microphone (with permission prompts)
 - Downloads open a share sheet
-- Links off nomask.ai open in Safari
+- Google and email sign-in stay inside the app. Other links open in an in-app window with a Close button, not in Safari
 - A friendly Retry screen if you are offline or a page fails to load
 - Site header, footer, and banners are hidden where possible, pinch-zoom and link previews are off, and a native spinner shows while a page loads
+
+## Sign in
+
+NoMask’s login page offers **Continue with Google** (`/auth/google/login`, then `accounts.google.com`, then back to `/auth/google/callback`) and **email and password** on the same screen.
+
+This app keeps that whole flow in a `WKWebView` that uses a Mobile Safari user agent (no `wv` marker and no app name in the UA), a persistent website data store, and a shared process pool. Pop-ups such as `window.open` or `target=_blank` open as a child web view in a sheet that can call `window.close`. Logins are saved on the phone and should still be there after you close the app.
+
+If Google still refuses the sign-in (it sometimes blocks embedded browsers even when the user agent looks like Safari), the app shows a note and offers email login, a retry, and a system sign-in window (`ASWebAuthenticationSession`). That system window may not be able to hand the session back, because this unofficial app cannot claim `nomask.ai` as an associated domain.
 
 ## Install
 
