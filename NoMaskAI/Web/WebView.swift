@@ -2,6 +2,7 @@ import SwiftUI
 import WebKit
 import Network
 import UIKit
+import AuthenticationServices
 
 final class BrowserModel: ObservableObject {
     @Published var canGoBack = false
@@ -12,10 +13,13 @@ final class BrowserModel: ObservableObject {
     @Published var isOffline = false
     @Published var keyboardVisible = false
     @Published var shareItem: URL?
+    @Published var googleBlocked = false
 
     weak var webView: WKWebView?
     var pendingCommand: String?
     var startURL = Site.chat
+    var lastGoogleOAuthURL: URL?
+    let systemAuth = SystemAuthBroker()
 
     enum Script {
         static let bootstrap = """
@@ -110,6 +114,7 @@ final class BrowserModel: ObservableObject {
     func load(_ url: URL) {
         errorMessage = nil
         isLoading = true
+        if Site.isOwned(url) { googleBlocked = false }
         webView?.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 30))
     }
 
@@ -173,9 +178,8 @@ final class BrowserModel: ObservableObject {
         }
     }
 
-    func openInSafari() {
-        let url = webView?.url ?? startURL
-        UIApplication.shared.open(url)
+    func openCurrentInAppBrowser() {
+        InAppBrowser.present(url: webView?.url ?? startURL, title: "NoMask AI")
     }
 
     func shareCurrentPage() {
@@ -186,6 +190,31 @@ final class BrowserModel: ObservableObject {
         shareItem = url
     }
 
+    func useEmailLogin() {
+        googleBlocked = false
+        load(Site.login)
+    }
+
+    func retryGoogleLogin() {
+        googleBlocked = false
+        load(Site.googleLogin)
+    }
+
+    func startSystemGoogleSignIn() {
+        let url = lastGoogleOAuthURL ?? Site.googleLogin
+        systemAuth.start(url: url) { [weak self] result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let callback):
+                    self?.googleBlocked = false
+                    self?.load(callback)
+                case .failure:
+                    self?.googleBlocked = true
+                }
+            }
+        }
+    }
+
     func clearSiteData() {
         let store = WKWebsiteDataStore.default()
         store.fetchDataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes()) { records in
@@ -193,6 +222,7 @@ final class BrowserModel: ObservableObject {
                 DispatchQueue.main.async {
                     HTTPCookieStorage.shared.removeCookies(since: .distantPast)
                     self.hasRenderedPage = false
+                    self.googleBlocked = false
                     self.load(Site.chat)
                 }
             }
@@ -213,7 +243,8 @@ struct WebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.processPool = WebKitStore.processPool
+        config.websiteDataStore = WebKitStore.dataStore
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.defaultWebpagePreferences.preferredContentMode = .mobile
@@ -227,6 +258,7 @@ struct WebView: UIViewRepresentable {
         config.userContentController.addUserScript(end)
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = Site.safariUserAgent
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
@@ -254,6 +286,7 @@ struct WebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        webView.customUserAgent = Site.safariUserAgent
         webView.scrollView.pinchGestureRecognizer?.isEnabled = false
     }
 
@@ -284,12 +317,12 @@ struct WebView: UIViewRepresentable {
         }
 
         func observe(_ webView: WKWebView) {
-            observations = [
+            observations.append(contentsOf: [
                 webView.observe(\.canGoBack) { [weak self] _, _ in self?.sync() },
                 webView.observe(\.canGoForward) { [weak self] _, _ in self?.sync() },
                 webView.observe(\.isLoading) { [weak self] _, _ in self?.sync() },
                 webView.observe(\.url) { [weak self] _, _ in self?.sync() }
-            ]
+            ])
         }
 
         private func sync() {
@@ -327,6 +360,15 @@ struct WebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             webView.evaluateJavaScript(BrowserModel.Script.bootstrap, completionHandler: nil)
+            if let url = webView.url {
+                inspectForGoogleBlock(webView: webView, url: url)
+                if Site.isOwned(url), url.path.contains("/auth/google/callback") || url.path.contains("/chat") || url.path.contains("/login") == false {
+                    // A successful return from Google lands on the callback, then usually /chat.
+                }
+                if Site.isOwned(url) {
+                    DispatchQueue.main.async { self.model.googleBlocked = false }
+                }
+            }
             DispatchQueue.main.async {
                 self.model.isLoading = false
                 self.model.hasRenderedPage = true
@@ -366,24 +408,33 @@ struct WebView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            let offsite = (scheme == "http" || scheme == "https") && !Site.isOwned(url)
-            let newWindow = navigationAction.targetFrame == nil
-            if offsite && (navigationAction.navigationType == .linkActivated || newWindow) {
-                UIApplication.shared.open(url)
-                decisionHandler(.cancel)
+
+            if let host = url.host, Site.isGoogleHost(url) || host.contains("accounts.google") {
+                model.lastGoogleOAuthURL = url
+            }
+            if Site.isGoogleBlocked(url: url) {
+                DispatchQueue.main.async { self.model.googleBlocked = true }
+            }
+
+            // Never send NoMask or sign-in / auth hosts out of the app.
+            if Site.staysInPrimaryWebView(url) {
+                decisionHandler(.allow)
                 return
             }
-            if newWindow {
-                if scheme == "about" || scheme == "blob" || Site.isOwned(url) {
-                    webView.load(URLRequest(url: url))
-                }
+
+            if scheme == "http" || scheme == "https" {
                 decisionHandler(.cancel)
+                InAppBrowser.present(url: url, title: url.host ?? "Page")
                 return
             }
+
             decisionHandler(.allow)
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if let url = navigationResponse.response.url, Site.isGoogleBlocked(url: url) {
+                DispatchQueue.main.async { self.model.googleBlocked = true }
+            }
             if !navigationResponse.canShowMIMEType {
                 decisionHandler(.download)
                 return
@@ -407,14 +458,27 @@ struct WebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if let url = navigationAction.request.url {
-                if Site.isOwned(url) {
-                    webView.load(URLRequest(url: url))
-                } else if url.scheme == "http" || url.scheme == "https" {
-                    UIApplication.shared.open(url)
-                }
+            // Must use the configuration WebKit gives us so the popup shares the
+            // process pool and can post the OAuth result back to the opener.
+            let child = WKWebView(frame: .zero, configuration: configuration)
+            child.customUserAgent = Site.safariUserAgent
+            child.navigationDelegate = self
+            child.uiDelegate = self
+            child.allowsBackForwardNavigationGestures = true
+            child.allowsLinkPreview = false
+            child.isOpaque = false
+            child.backgroundColor = UIColor(red: 13 / 255, green: 13 / 255, blue: 13 / 255, alpha: 1)
+            child.scrollView.pinchGestureRecognizer?.isEnabled = false
+            observe(child)
+            InAppBrowser.present(existing: child, title: "Sign in")
+            return child
+        }
+
+        func webViewDidClose(_ webView: WKWebView) {
+            InAppBrowser.dismiss(containing: webView)
+            if let main = model.webView, main !== webView {
+                main.reload()
             }
-            return nil
         }
 
         func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
@@ -429,7 +493,7 @@ struct WebView: UIViewRepresentable {
             let alert = UIAlertController(title: "NoMask AI", message: message, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
             alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
-            topController()?.present(alert, animated: true)
+            InAppBrowser.topController()?.present(alert, animated: true)
         }
 
         func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
@@ -437,7 +501,7 @@ struct WebView: UIViewRepresentable {
             alert.addTextField { $0.text = defaultText }
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
             alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(alert.textFields?.first?.text) })
-            topController()?.present(alert, animated: true)
+            InAppBrowser.topController()?.present(alert, animated: true)
         }
 
         func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
@@ -468,18 +532,138 @@ struct WebView: UIViewRepresentable {
             downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
         }
 
+        private func inspectForGoogleBlock(webView: WKWebView, url: URL) {
+            guard Site.isGoogleHost(url) || Site.isGoogleBlocked(url: url) else { return }
+            if Site.isGoogleBlocked(url: url) {
+                DispatchQueue.main.async { self.model.googleBlocked = true }
+                return
+            }
+            webView.evaluateJavaScript("document.documentElement ? document.documentElement.innerText : ''") { result, _ in
+                let text = result as? String
+                if let text, Site.isGoogleBlocked(url: url, html: text) {
+                    DispatchQueue.main.async { self.model.googleBlocked = true }
+                }
+            }
+        }
+
         private func presentAlert(title: String, message: String, completion: @escaping () -> Void) {
             let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completion() })
-            topController()?.present(alert, animated: true)
+            InAppBrowser.topController()?.present(alert, animated: true)
         }
+    }
+}
 
-        private func topController() -> UIViewController? {
-            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
-            var top = window?.rootViewController
-            while let presented = top?.presentedViewController { top = presented }
-            return top
+/// In-app window used for OAuth pop-ups and for ordinary external links,
+/// so the user is never sent out to Safari.
+enum InAppBrowser {
+    static func present(url: URL, title: String) {
+        let config = WKWebViewConfiguration()
+        config.processPool = WebKitStore.processPool
+        config.websiteDataStore = WebKitStore.dataStore
+        config.allowsInlineMediaPlayback = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = Site.safariUserAgent
+        webView.allowsBackForwardNavigationGestures = true
+        webView.allowsLinkPreview = false
+        present(existing: webView, title: title)
+        webView.load(URLRequest(url: url))
+    }
+
+    static func present(existing webView: WKWebView, title: String) {
+        DispatchQueue.main.async {
+            let vc = InAppBrowserController(webView: webView, title: title)
+            let nav = UINavigationController(rootViewController: vc)
+            nav.modalPresentationStyle = .pageSheet
+            if let sheet = nav.sheetPresentationController {
+                sheet.detents = [.large()]
+                sheet.prefersGrabberVisible = true
+            }
+            topController()?.present(nav, animated: true)
         }
+    }
+
+    static func dismiss(containing webView: WKWebView) {
+        DispatchQueue.main.async {
+            var responder: UIResponder? = webView
+            while let current = responder {
+                if let vc = current as? UIViewController, vc.presentingViewController != nil {
+                    vc.dismiss(animated: true)
+                    return
+                }
+                responder = current.next
+            }
+        }
+    }
+
+    static func topController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController { top = presented }
+        return top
+    }
+}
+
+final class InAppBrowserController: UIViewController {
+    let embedded: WKWebView
+    private let pageTitle: String
+
+    init(webView: WKWebView, title: String) {
+        self.embedded = webView
+        self.pageTitle = title
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 13 / 255, green: 13 / 255, blue: 13 / 255, alpha: 1)
+        title = pageTitle
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Close", style: .done, target: self, action: #selector(close))
+        embedded.translatesAutoresizingMaskIntoConstraints = false
+        if embedded.superview == nil {
+            view.addSubview(embedded)
+            NSLayoutConstraint.activate([
+                embedded.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                embedded.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                embedded.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+                embedded.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            ])
+        }
+    }
+
+    @objc private func close() {
+        dismiss(animated: true)
+    }
+}
+
+final class SystemAuthBroker: NSObject, ASWebAuthenticationPresentationContextProviding {
+    private var session: ASWebAuthenticationSession?
+
+    func start(url: URL, completion: @escaping (Result<URL, Error>) -> Void) {
+        session?.cancel()
+        let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "https") { callback, error in
+            if let callback {
+                completion(.success(callback))
+            } else {
+                completion(.failure(error ?? URLError(.cancelled)))
+            }
+        }
+        session.prefersEphemeralWebBrowserSession = false
+        session.presentationContextProvider = self
+        self.session = session
+        if !session.start() {
+            completion(.failure(URLError(.unknown)))
+        }
+    }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.flatMap(\.windows).first(where: \.isKeyWindow)
+            ?? scenes.first?.windows.first
+            ?? ASPresentationAnchor()
     }
 }

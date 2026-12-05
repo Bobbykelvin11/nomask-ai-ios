@@ -100,7 +100,7 @@ struct RootView: View {
 
             Menu {
                 Button("Choose model") { browser.runScript(BrowserModel.Script.openModels) }
-                Button("Open in Safari") { browser.openInSafari() }
+                Button("Open in a window") { browser.openCurrentInAppBrowser() }
                 Button("Share") { browser.shareCurrentPage() }
                 Button("Forward") { browser.goForward() }
                     .disabled(!browser.canGoForward)
@@ -149,6 +149,23 @@ struct RootView: View {
                     haptic()
                     browser.retry()
                 }
+            }
+
+            if browser.googleBlocked {
+                GoogleBlockedCard(
+                    onEmail: {
+                        haptic()
+                        browser.useEmailLogin()
+                    },
+                    onRetry: {
+                        haptic()
+                        browser.retryGoogleLogin()
+                    },
+                    onSystem: {
+                        haptic()
+                        browser.startSystemGoogleSignIn()
+                    }
+                )
             }
 
             if !browser.keyboardVisible {
@@ -342,6 +359,52 @@ struct ErrorScreen: View {
     }
 }
 
+struct GoogleBlockedCard: View {
+    var onEmail: () -> Void
+    var onRetry: () -> Void
+    var onSystem: () -> Void
+
+    var body: some View {
+        VStack {
+            Spacer()
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Google would not finish sign-in")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(Palette.ink)
+                Text("Google sometimes blocks sign-in inside an app. Your login never left NoMask AI. Use email on this screen instead, or try Google again.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(action: onEmail) {
+                    Text("Use email login")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(Color.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Palette.lime, in: Capsule())
+                }
+                Button("Try Google again", action: onRetry)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Palette.ink)
+                    .frame(maxWidth: .infinity)
+                Button("Try the system sign-in window", action: onSystem)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Palette.muted)
+                    .frame(maxWidth: .infinity)
+            }
+            .padding(18)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(Palette.ink.opacity(0.12), lineWidth: 1)
+            )
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+        .background(Color.black.opacity(0.45).ignoresSafeArea())
+    }
+}
+
 struct SettingsSheet: View {
     @ObservedObject var browser: BrowserModel
     var onLogin: () -> Void
@@ -360,13 +423,13 @@ struct SettingsSheet: View {
                 } header: {
                     Text("Account")
                 } footer: {
-                    Text("Sign-in happens on nomask.ai and stays saved on this phone. Guest chat is limited to 15 messages a day on the free plan.")
+                    Text("Google and email sign-in stay inside the app. Your login is saved on this phone so it is still there after you close the app. Guest chat is limited to 15 messages a day on the free plan.")
                 }
 
                 Section("This app") {
-                    Button("Open in Safari") {
+                    Button("Open current page in a window") {
                         dismiss()
-                        browser.openInSafari()
+                        browser.openCurrentInAppBrowser()
                     }
                     Button("Share page") {
                         dismiss()
@@ -380,7 +443,7 @@ struct SettingsSheet: View {
                 }
 
                 Section("About") {
-                    LabeledContent("Version", value: "1.0.0")
+                    LabeledContent("Version", value: "1.0.1")
                     Text("Unofficial iOS app for nomask.ai. It is not made by NoMask. The official API is prepaid, so this app opens the free website in a native-feeling shell and does not use private endpoints.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
